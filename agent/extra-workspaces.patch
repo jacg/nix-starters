@@ -1,0 +1,420 @@
+diff --git a/launcher/lib/host_state.py b/launcher/lib/host_state.py
+index dffc348..cd7f04f 100644
+--- a/launcher/lib/host_state.py
++++ b/launcher/lib/host_state.py
+@@ -21,6 +21,8 @@ from launcher.lib.symlinks import ResolvedPath, Symlink, resolve_path
+ SYSTEMD_RESOLV_CONF = Path("/run/systemd/resolve/resolv.conf")
+ RESOLV_CONF = Path("/etc/resolv.conf")
+ DEFAULT_NIX_DAEMON_SOCKET = Path("/nix/var/nix/daemon-socket/socket")
++# Directories exposed as the launch directory is, colon-separated as in PATH.
++EXTRA_WORKSPACES = "AGENT_SANDBOX_EXTRA_WORKSPACES"
+ 
+ 
+ @dataclass(frozen=True, kw_only=True)
+@@ -48,9 +50,24 @@ class DeclaredDir(DeclaredPath):
+     inner_symlinks: tuple[ResolvedPath, ...]
+ 
+ 
++@dataclass(frozen=True, kw_only=True)
++class ExtraWorkspace:
++    """A directory exposed as the launch directory is, git protections
++    included. Named per launch rather than declared at build time: which
++    other repositories a session needs varies with the work."""
++
++    unexpanded_path: str
++    # Resolved in full, as os.getcwd() reports the launch directory. A
++    # relative entry is left as given, for get_launch_refusals to refuse.
++    path: Path
++    is_dir: bool
++    git: GitState | None
++
++
+ @dataclass(frozen=True, kw_only=True)
+ class HostState:
+     cwd: Path
++    extra_workspaces: tuple[ExtraWorkspace, ...]
+     real_home: Path
+     uid: int
+     gid: int
+@@ -275,6 +292,7 @@ class _CommonHostState(TypedDict):
+     """The fields both platforms share, typed so `**` is checked by mypy."""
+ 
+     cwd: Path
++    extra_workspaces: tuple[ExtraWorkspace, ...]
+     real_home: Path
+     uid: int
+     gid: int
+@@ -286,6 +304,26 @@ class _CommonHostState(TypedDict):
+     nix_daemon_socket: Path | None
+ 
+ 
++def _get_extra_workspaces(git: Path) -> tuple[ExtraWorkspace, ...]:
++    workspaces: list[ExtraWorkspace] = []
++    for entry in os.environ.get(EXTRA_WORKSPACES, "").split(":"):
++        if not entry:
++            continue
++        path = Path(entry)
++        if path.is_absolute():
++            path = Path(os.path.realpath(path))
++        is_dir = path.is_absolute() and path.is_dir()
++        workspaces.append(
++            ExtraWorkspace(
++                unexpanded_path=entry,
++                path=path,
++                is_dir=is_dir,
++                git=read_git_state(git, path) if is_dir else None,
++            )
++        )
++    return tuple(workspaces)
++
++
+ def _common_host_state(
+     spec: SandboxBuildSpecLinux | SandboxBuildSpecDarwin,
+ ) -> _CommonHostState:
+@@ -310,6 +348,7 @@ def _common_host_state(
+ 
+     return _CommonHostState(
+         cwd=cwd,
++        extra_workspaces=_get_extra_workspaces(spec.dependencies.git),
+         # Resolved in full, unlike declared paths: the home is only compared,
+         # never bound, and it has to match what os.getcwd() reports even
+         # when $HOME is itself a symlink.
+@@ -325,38 +364,66 @@ def _common_host_state(
+     )
+ 
+ 
+-def _is_git_root_the_home(host: HostState, git: GitState) -> bool:
++def _is_git_root_the_home(host: HostState, directory: Path, git: GitState) -> bool:
+     # A home-rooted repo's object store holds the history of tracked
+     # dotfiles. Launching from the home directory itself is the exception:
+     # the user has already confirmed that the whole home is exposed.
+     if host.real_home == git.repo_root:
+-        return host.cwd != host.real_home
++        return directory != host.real_home
+     return git.repo_root in host.real_home.parents
+ 
+ 
+-def get_usable_git_state(host: HostState) -> tuple[GitState | None, list[str]]:
+-    if host.git is None:
++def _get_usable_git(
++    host: HostState, directory: Path, git: GitState | None
++) -> tuple[GitState | None, list[str]]:
++    if git is None:
+         return None, []
+-    if _is_git_root_the_home(host, host.git):
++    if _is_git_root_the_home(host, directory, git):
+         return None, [
+-            f"{WARN_PREFIX} git root resolves to your home directory "
+-            f"({host.real_home}), which the sandbox will not expose. "
+-            f"git is disabled for this session."
++            f"{WARN_PREFIX} git root of {directory} resolves to your home "
++            f"directory ({host.real_home}), which the sandbox will not expose. "
++            f"git is disabled there for this session."
+         ]
+-    return host.git, []
++    return git, []
++
++
++def get_usable_git_state(host: HostState) -> tuple[GitState | None, list[str]]:
++    return _get_usable_git(host, host.cwd, host.git)
++
++
++@dataclass(frozen=True, kw_only=True)
++class Workspace:
++    # `git` as get_usable_git_state judges it, not as read from the host.
++    path: Path
++    git: GitState | None
+ 
+ 
+-def get_grantable_repo_root(host: HostState, git: GitState | None) -> Path | None:
+-    # The work tree root, when granting it adds access the launch directory
+-    # does not already have. Below a work tree root it is what lets git report
+-    # on files above the launch directory, so withholding it would make git
+-    # status and git diff call them deleted rather than fail.
++def get_usable_workspaces(host: HostState) -> tuple[list[Workspace], list[str]]:
++    """The launch directory, then every extra workspace. Only for a launch
++    get_launch_refusals has allowed, so every path is an absolute
++    directory."""
++    workspaces: list[Workspace] = []
++    warnings: list[str] = []
++    named = [(host.cwd, host.git)]
++    named += [(extra.path, extra.git) for extra in host.extra_workspaces]
++    for path, read_git in named:
++        git, git_warnings = _get_usable_git(host, path, read_git)
++        workspaces.append(Workspace(path=path, git=git))
++        warnings += git_warnings
++    return workspaces, warnings
++
++
++def get_grantable_repo_root(directory: Path, git: GitState | None) -> Path | None:
++    # The work tree root, when granting it adds access the workspace
++    # `directory` does not already have. Below a work tree root it is what
++    # lets git report on files above the workspace, so withholding it would
++    # make git status and git diff call them deleted rather than fail.
+     #
+     # `git` is what get_usable_git_state returned, not host.git: a home-rooted
+     # repo has git disabled, and nothing should be granted on its behalf.
+     if git is None:
+         return None
+-    if git.work_tree_root == host.cwd:
++    if git.work_tree_root == directory:
+         return None
+     return git.work_tree_root
+ 
+diff --git a/launcher/lib/launch_checks.py b/launcher/lib/launch_checks.py
+index 11f5b69..de12209 100644
+--- a/launcher/lib/launch_checks.py
++++ b/launcher/lib/launch_checks.py
+@@ -4,6 +4,7 @@ from pathlib import Path
+ from launcher.lib.build_spec import SandboxBuildSpecDarwin, SandboxBuildSpecLinux
+ from launcher.lib.constants import ERROR_PREFIX, WARN_PREFIX
+ from launcher.lib.host_state import (
++    EXTRA_WORKSPACES,
+     DeclaredDir,
+     DeclaredPath,
+     HostStateDarwin,
+@@ -111,6 +112,39 @@ def _get_nested_bind_conflicts(
+     return conflicts
+ 
+ 
++def _get_extra_workspace_refusals(
++    spec: SandboxBuildSpecLinux | SandboxBuildSpecDarwin,
++    host: HostStateLinux | HostStateDarwin,
++) -> list[str]:
++    # The home itself is refused outright rather than confirmed as for the
++    # launch directory: naming it in a variable is too easy to do by accident.
++    if not host.extra_workspaces:
++        return []
++    if spec.platform == "darwin":
++        return [
++            f"{EXTRA_WORKSPACES} is set, but extra workspaces are not "
++            f"supported on darwin."
++        ]
++    refusals: list[str] = []
++    for workspace in host.extra_workspaces:
++        path = workspace.path
++        if not path.is_absolute():
++            problem = "is not an absolute path"
++        elif not workspace.is_dir:
++            problem = "is not a directory"
++        elif path == Path("/") or path in host.real_home.parents:
++            problem = f"sits above your home directory ({host.real_home})"
++        elif path == host.real_home:
++            problem = "is your home directory"
++        else:
++            continue
++        refusals.append(
++            f"{workspace.unexpanded_path}: named in {EXTRA_WORKSPACES} but "
++            f"{problem}, and an extra workspace is writable inside the sandbox."
++        )
++    return refusals
++
++
+ def _confirm_home_cwd_launch(host: HostStateLinux | HostStateDarwin) -> bool:
+     # /dev/tty rather than stdin, so this neither consumes input meant for
+     # the agent nor auto-answers itself when stdin is a pipe. There is
+@@ -206,6 +240,8 @@ def get_launch_refusals(
+             f"listens elsewhere."
+         )
+ 
++    refusals += _get_extra_workspace_refusals(spec, host)
++
+     if _is_cwd_above_home(host):
+         refusals.append(
+             f"refusing to launch from {host.cwd}: it sits above your home directory "
+diff --git a/launcher/lib/launch_config/darwin/compute.py b/launcher/lib/launch_config/darwin/compute.py
+index b56d9d9..d5fbeb5 100644
+--- a/launcher/lib/launch_config/darwin/compute.py
++++ b/launcher/lib/launch_config/darwin/compute.py
+@@ -251,7 +251,7 @@ def _get_profile_lines(
+ ) -> list[str]:
+     repo_root_parent = git.repo_root.parent if git is not None else None
+     git_dir = git.common_dir if git is not None else None
+-    repo_root = get_grantable_repo_root(host, git)
++    repo_root = get_grantable_repo_root(host.cwd, git)
+ 
+     lines: list[str] = []
+     lines += seatbelt.HEADER
+diff --git a/launcher/lib/launch_config/linux/binds.py b/launcher/lib/launch_config/linux/binds.py
+index 2239e16..a5310f8 100644
+--- a/launcher/lib/launch_config/linux/binds.py
++++ b/launcher/lib/launch_config/linux/binds.py
+@@ -17,6 +17,7 @@ from launcher.lib.host_state import (
+     DeclaredDir,
+     DeclaredPath,
+     HostStateLinux,
++    Workspace,
+     get_grantable_repo_root,
+ )
+ from launcher.lib.launch_config.shared import (
+@@ -54,7 +55,9 @@ class DeclaredBinds:
+ 
+ 
+ def get_bound_prefixes(
+-    spec: SandboxBuildSpecLinux, host: HostStateLinux, git: GitState | None
++    spec: SandboxBuildSpecLinux,
++    host: HostStateLinux,
++    workspaces: Sequence[Workspace],
+ ) -> list[Path]:
+     prefixes: list[Path] = []
+     if spec.allow_nix:
+@@ -67,15 +70,17 @@ def get_bound_prefixes(
+         for declared in host.declared
+         if isinstance(declared, DeclaredDir)
+     ]
+-    prefixes.append(host.cwd)
+     prefixes += list(ETC_PREFIXES)
+-    # The repo root only when compute.py actually binds it: listing a prefix
+-    # nothing binds would skip a declared path that then has no bind at all.
+-    repo_root = get_grantable_repo_root(host, git)
+-    if repo_root is not None:
+-        prefixes.append(repo_root)
+-    if git is not None:
+-        prefixes.append(git.common_dir)
++    for workspace in workspaces:
++        prefixes.append(workspace.path)
++        # The repo root only when compute.py actually binds it: listing a
++        # prefix nothing binds would skip a declared path that then has no
++        # bind at all.
++        repo_root = get_grantable_repo_root(workspace.path, workspace.git)
++        if repo_root is not None:
++            prefixes.append(repo_root)
++        if workspace.git is not None:
++            prefixes.append(workspace.git.common_dir)
+     return prefixes
+ 
+ 
+@@ -199,17 +204,29 @@ def get_declared_binds(host: HostStateLinux, prefixes: Sequence[Path]) -> Declar
+ 
+ 
+ def get_git_binds(
+-    spec: SandboxBuildSpecLinux, git: GitState | None
++    spec: SandboxBuildSpecLinux, gits: Sequence[GitState]
+ ) -> tuple[list[str], list[Path]]:
++    # Every git directory before any protection, so that no repository's
++    # read-write bind can land over another's protected paths, as it would
++    # where one git directory lies inside another or two workspaces share
++    # one. Each path once, though workspaces sharing a git directory each
++    # report it.
++    #
+     # A protected path that does not exist yet would otherwise simply be
+     # created; binding an empty file over it makes it read-only instead.
+-    if git is None:
+-        return [], []
+-    args = ["--bind", str(git.common_dir), str(git.common_dir)]
++    common_dirs = dict.fromkeys(git.common_dir for git in gits)
++    protected_dirs = dict.fromkeys(path for git in gits for path in git.protected_dirs)
++    protected_files: dict[Path, bool] = {}
++    for git in gits:
++        protected_files.update(git.protected_files)
++
++    args: list[str] = []
+     masked: list[Path] = []
+-    for protected in git.protected_dirs:
++    for common_dir in common_dirs:
++        args.extend(["--bind", str(common_dir), str(common_dir)])
++    for protected in protected_dirs:
+         args.extend(["--ro-bind", str(protected), str(protected)])
+-    for protected, exists in git.protected_files.items():
++    for protected, exists in protected_files.items():
+         if exists:
+             args.extend(["--ro-bind", str(protected), str(protected)])
+         else:
+diff --git a/launcher/lib/launch_config/linux/compute.py b/launcher/lib/launch_config/linux/compute.py
+index 2ec5ae8..faec657 100644
+--- a/launcher/lib/launch_config/linux/compute.py
++++ b/launcher/lib/launch_config/linux/compute.py
+@@ -16,13 +16,11 @@ from launcher.lib.constants import (
+     SECCOMP_FD,
+     SECCOMP_FILTER,
+ )
+-from launcher.lib.git_state import (
+-    GitState,
+-)
+ from launcher.lib.host_state import (
+     HostStateLinux,
++    Workspace,
+     get_grantable_repo_root,
+-    get_usable_git_state,
++    get_usable_workspaces,
+ )
+ from launcher.lib.launch_config.linux.binds import (
+     DeclaredBinds,
+@@ -168,7 +166,7 @@ def _get_bwrap_args(
+     spec: SandboxBuildSpecLinux,
+     host: HostStateLinux,
+     session: SessionState,
+-    git: GitState | None,
++    workspaces: Sequence[Workspace],
+     binds: DeclaredBinds,
+     git_args: Sequence[str],
+ ) -> list[str]:
+@@ -208,13 +206,17 @@ def _get_bwrap_args(
+     args += ["--tmpfs", str(SANDBOX_TMPDIR)]
+     args += ["--tmpfs", str(host.real_home)]
+ 
+-    # Withheld at a work tree root, where the cwd bind below already covers the
+-    # work tree. Must stay in step with get_bound_prefixes, which skips binds
+-    # this one would have covered.
+-    repo_root = get_grantable_repo_root(host, git)
+-    if repo_root is not None:
+-        args += ["--ro-bind", str(repo_root), str(repo_root)]
+-    args += ["--bind", str(host.cwd), str(host.cwd)]
++    # Withheld at a work tree root, where the workspace bind below already
++    # covers the work tree. Must stay in step with get_bound_prefixes, which
++    # skips binds this one would have covered. Every root before any
++    # workspace, so that one workspace's read-only root cannot land over
++    # another workspace inside it.
++    for workspace in workspaces:
++        repo_root = get_grantable_repo_root(workspace.path, workspace.git)
++        if repo_root is not None:
++            args += ["--ro-bind", str(repo_root), str(repo_root)]
++    for workspace in workspaces:
++        args += ["--bind", str(workspace.path), str(workspace.path)]
+ 
+     args += list(binds.dir_binds)
+     args += list(binds.file_binds)
+@@ -260,11 +262,12 @@ def compute_launch_config(
+     host: HostStateLinux,
+     session: SessionState,
+ ) -> SandboxLaunchConfigLinux:
+-    git, warnings = get_usable_git_state(host)
++    workspaces, warnings = get_usable_workspaces(host)
+     warnings += get_sessions_root_warnings(host, session.session_dir)
+-    prefixes = get_bound_prefixes(spec, host, git)
++    prefixes = get_bound_prefixes(spec, host, workspaces)
+     binds = get_declared_binds(host, prefixes)
+-    git_args, masked = get_git_binds(spec, git)
++    gits = [workspace.git for workspace in workspaces if workspace.git is not None]
++    git_args, masked = get_git_binds(spec, gits)
+ 
+     proxy_port = session.proxy.port if session.proxy is not None else None
+     sysctls: dict[str, str] = {}
+@@ -282,7 +285,7 @@ def compute_launch_config(
+         seccomp_program = get_unix_deny_filter(host.machine)
+         seccomp_filter = session.session_dir / SECCOMP_FILTER
+ 
+-    bwrap_args = _get_bwrap_args(spec, host, session, git, binds, git_args)
++    bwrap_args = _get_bwrap_args(spec, host, session, workspaces, binds, git_args)
+ 
+     argv_before_env = (
+         [str(spec.dependencies.pasta)]
+diff --git a/launcher/lib/launch_log.py b/launcher/lib/launch_log.py
+index f513015..924bc3e 100644
+--- a/launcher/lib/launch_log.py
++++ b/launcher/lib/launch_log.py
+@@ -129,6 +129,14 @@ def write_launch_outcome(
+             )
+         )
+ 
++    extra = host.extra_workspaces
++    lines.append(_field("extra workspaces", _NONE if not extra else ""))
++    for workspace in extra:
++        if workspace.git is None:
++            lines.append(f"  {workspace.path}")
++        else:
++            lines.append(f"  {workspace.path} (git dir {workspace.git.common_dir})")
++
+     if session.proxy is None:
+         lines.append(_field("proxy", _NONE))
+     else:

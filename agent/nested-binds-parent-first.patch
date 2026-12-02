@@ -1,0 +1,68 @@
+diff --git a/launcher/lib/launch_config/linux/binds.py b/launcher/lib/launch_config/linux/binds.py
+index e44bead..2239e16 100644
+--- a/launcher/lib/launch_config/linux/binds.py
++++ b/launcher/lib/launch_config/linux/binds.py
+@@ -39,8 +39,12 @@ ETC_PREFIXES = (
+ 
+ @dataclass(frozen=True, kw_only=True)
+ class DeclaredBinds:
++    # Every declared directory, read-write and read-only together, parent
++    # before child: bubblewrap applies binds in argv order, so the deeper
++    # declaration wins wherever two nest. A read-only dir inside a read-write
++    # one stays read-only, and a read-write dir inside a read-only one is
++    # writable. Of two declarations of the same path, read-only comes last.
+     dir_binds: tuple[str, ...]
+-    ro_dir_binds: tuple[str, ...]
+     file_binds: tuple[str, ...]
+     ro_file_binds: tuple[str, ...]
+     parent_dirs: tuple[str, ...]
+@@ -130,8 +134,7 @@ def _get_declared_bind_args(
+ 
+ 
+ def get_declared_binds(host: HostStateLinux, prefixes: Sequence[Path]) -> DeclaredBinds:
+-    dir_binds: list[str] = []
+-    ro_dir_binds: list[str] = []
++    dir_entries: list[tuple[int, bool, list[str]]] = []
+     file_binds: list[str] = []
+     ro_file_binds: list[str] = []
+     parent_dirs: list[str] = []
+@@ -158,10 +161,9 @@ def get_declared_binds(host: HostStateLinux, prefixes: Sequence[Path]) -> Declar
+ 
+         bind_args = _get_declared_bind_args(declared, prefixes)
+         is_dir = isinstance(declared, DeclaredDir)
+-        if is_dir and declared.mode == "rw":
+-            dir_binds += bind_args
+-        elif is_dir:
+-            ro_dir_binds += bind_args
++        if is_dir:
++            depth = len(declared.expanded_path.parts)
++            dir_entries.append((depth, declared.mode != "rw", bind_args))
+         elif declared.mode == "rw":
+             file_binds += bind_args
+         else:
+@@ -182,8 +184,11 @@ def get_declared_binds(host: HostStateLinux, prefixes: Sequence[Path]) -> Declar
+             )
+ 
+     return DeclaredBinds(
+-        dir_binds=tuple(dir_binds),
+-        ro_dir_binds=tuple(ro_dir_binds),
++        dir_binds=tuple(
++            arg
++            for _, _, bind_args in sorted(dir_entries, key=lambda e: (e[0], e[1]))
++            for arg in bind_args
++        ),
+         file_binds=tuple(file_binds),
+         ro_file_binds=tuple(ro_file_binds),
+         parent_dirs=tuple(parent_dirs),
+diff --git a/launcher/lib/launch_config/linux/compute.py b/launcher/lib/launch_config/linux/compute.py
+index f95b3bc..2ec5ae8 100644
+--- a/launcher/lib/launch_config/linux/compute.py
++++ b/launcher/lib/launch_config/linux/compute.py
+@@ -217,7 +217,6 @@ def _get_bwrap_args(
+     args += ["--bind", str(host.cwd), str(host.cwd)]
+ 
+     args += list(binds.dir_binds)
+-    args += list(binds.ro_dir_binds)
+     args += list(binds.file_binds)
+     args += list(binds.ro_file_binds)
+     args += list(binds.parent_dirs)

@@ -1,0 +1,186 @@
+diff --git a/launcher/lib/host_state.py b/launcher/lib/host_state.py
+index cd7f04f..cebb3d1 100644
+--- a/launcher/lib/host_state.py
++++ b/launcher/lib/host_state.py
+@@ -23,6 +23,9 @@ RESOLV_CONF = Path("/etc/resolv.conf")
+ DEFAULT_NIX_DAEMON_SOCKET = Path("/nix/var/nix/daemon-socket/socket")
+ # Directories exposed as the launch directory is, colon-separated as in PATH.
+ EXTRA_WORKSPACES = "AGENT_SANDBOX_EXTRA_WORKSPACES"
++# Directories bound read-write, colon-separated: `host`, or `host=sandbox`
++# to show one somewhere else.
++EXTRA_BINDS = "AGENT_SANDBOX_EXTRA_BINDS"
+ 
+ 
+ @dataclass(frozen=True, kw_only=True)
+@@ -64,10 +67,29 @@ class ExtraWorkspace:
+     git: GitState | None
+ 
+ 
++@dataclass(frozen=True, kw_only=True)
++class ExtraBind:
++    """A host directory bound read-write, at its own path or another, after
++    every declared path, so that it wins inside a declared directory of
++    either mode. Named per launch, as extra workspaces are: what it binds,
++    such as a directory made for one launch, varies with the launch."""
++
++    unexpanded: str
++    # Resolved in full. A relative entry is left as given, for
++    # get_launch_refusals to refuse.
++    source: Path
++    source_is_dir: bool
++    # Where it shows: the source itself, else as given, since bubblewrap
++    # creates it there if it is absent.
++    destination: Path
++    destination_follows_symlink: bool
++
++
+ @dataclass(frozen=True, kw_only=True)
+ class HostState:
+     cwd: Path
+     extra_workspaces: tuple[ExtraWorkspace, ...]
++    extra_binds: tuple[ExtraBind, ...]
+     real_home: Path
+     uid: int
+     gid: int
+@@ -293,6 +315,7 @@ class _CommonHostState(TypedDict):
+ 
+     cwd: Path
+     extra_workspaces: tuple[ExtraWorkspace, ...]
++    extra_binds: tuple[ExtraBind, ...]
+     real_home: Path
+     uid: int
+     gid: int
+@@ -324,6 +347,29 @@ def _get_extra_workspaces(git: Path) -> tuple[ExtraWorkspace, ...]:
+     return tuple(workspaces)
+ 
+ 
++def _get_extra_binds() -> tuple[ExtraBind, ...]:
++    binds: list[ExtraBind] = []
++    for entry in os.environ.get(EXTRA_BINDS, "").split(":"):
++        if not entry:
++            continue
++        source_name, _, destination_name = entry.partition("=")
++        source = Path(source_name)
++        if source.is_absolute():
++            source = Path(os.path.realpath(source))
++        destination = Path(destination_name) if destination_name else source
++        resolved = Path(os.path.realpath(destination))
++        binds.append(
++            ExtraBind(
++                unexpanded=entry,
++                source=source,
++                source_is_dir=source.is_absolute() and source.is_dir(),
++                destination=destination,
++                destination_follows_symlink=resolved != destination,
++            )
++        )
++    return tuple(binds)
++
++
+ def _common_host_state(
+     spec: SandboxBuildSpecLinux | SandboxBuildSpecDarwin,
+ ) -> _CommonHostState:
+@@ -349,6 +395,7 @@ def _common_host_state(
+     return _CommonHostState(
+         cwd=cwd,
+         extra_workspaces=_get_extra_workspaces(spec.dependencies.git),
++        extra_binds=_get_extra_binds(),
+         # Resolved in full, unlike declared paths: the home is only compared,
+         # never bound, and it has to match what os.getcwd() reports even
+         # when $HOME is itself a symlink.
+diff --git a/launcher/lib/launch_checks.py b/launcher/lib/launch_checks.py
+index de12209..7c72b39 100644
+--- a/launcher/lib/launch_checks.py
++++ b/launcher/lib/launch_checks.py
+@@ -4,6 +4,7 @@ from pathlib import Path
+ from launcher.lib.build_spec import SandboxBuildSpecDarwin, SandboxBuildSpecLinux
+ from launcher.lib.constants import ERROR_PREFIX, WARN_PREFIX
+ from launcher.lib.host_state import (
++    EXTRA_BINDS,
+     EXTRA_WORKSPACES,
+     DeclaredDir,
+     DeclaredPath,
+@@ -145,6 +146,41 @@ def _get_extra_workspace_refusals(
+     return refusals
+ 
+ 
++def _get_extra_bind_refusals(
++    spec: SandboxBuildSpecLinux | SandboxBuildSpecDarwin,
++    host: HostStateLinux | HostStateDarwin,
++) -> list[str]:
++    # A symlink on the way to where the bind lands is refused: bubblewrap
++    # would follow it, and whoever could write it chose where that is.
++    if not host.extra_binds:
++        return []
++    if spec.platform == "darwin":
++        return [
++            f"{EXTRA_BINDS} is set, but extra binds are not supported on darwin."
++        ]
++    home = host.real_home
++    refusals: list[str] = []
++    for bind in host.extra_binds:
++        if not bind.source.is_absolute() or not bind.destination.is_absolute():
++            problem = "is not a pair of absolute paths"
++        elif not bind.source_is_dir:
++            problem = f"binds {bind.source}, which is not a directory"
++        elif bind.destination_follows_symlink:
++            problem = f"lands on {bind.destination}, which leads through a symlink"
++        elif any(
++            path == home or path in home.parents
++            for path in (bind.source, bind.destination)
++        ):
++            problem = f"binds your home directory ({home}) or above it"
++        else:
++            continue
++        refusals.append(
++            f"{bind.unexpanded}: named in {EXTRA_BINDS} but {problem}, and an "
++            f"extra bind is writable inside the sandbox."
++        )
++    return refusals
++
++
+ def _confirm_home_cwd_launch(host: HostStateLinux | HostStateDarwin) -> bool:
+     # /dev/tty rather than stdin, so this neither consumes input meant for
+     # the agent nor auto-answers itself when stdin is a pipe. There is
+@@ -241,6 +277,7 @@ def get_launch_refusals(
+         )
+ 
+     refusals += _get_extra_workspace_refusals(spec, host)
++    refusals += _get_extra_bind_refusals(spec, host)
+ 
+     if _is_cwd_above_home(host):
+         refusals.append(
+diff --git a/launcher/lib/launch_config/linux/compute.py b/launcher/lib/launch_config/linux/compute.py
+index faec657..157054f 100644
+--- a/launcher/lib/launch_config/linux/compute.py
++++ b/launcher/lib/launch_config/linux/compute.py
+@@ -228,6 +228,11 @@ def _get_bwrap_args(
+     args += list(binds.parent_symlinks)
+     args += list(git_args)
+ 
++    # After every declared path, so that each wins inside a declared
++    # directory of either mode.
++    for extra in host.extra_binds:
++        args += ["--bind", str(extra.source), str(extra.destination)]
++
+     # The socket itself, not its directory, which for a socket resolving into
+     # /run would hand over every other daemon's socket there. Emitted after
+     # the masks and the declared binds, either of which would otherwise mount
+diff --git a/launcher/lib/launch_log.py b/launcher/lib/launch_log.py
+index 924bc3e..3799ac8 100644
+--- a/launcher/lib/launch_log.py
++++ b/launcher/lib/launch_log.py
+@@ -137,6 +137,13 @@ def write_launch_outcome(
+         else:
+             lines.append(f"  {workspace.path} (git dir {workspace.git.common_dir})")
+ 
++    lines.append(_field("extra binds", _NONE if not host.extra_binds else ""))
++    for bind in host.extra_binds:
++        if bind.destination == bind.source:
++            lines.append(f"  {bind.source}")
++        else:
++            lines.append(f"  {bind.source} -> {bind.destination}")
++
+     if session.proxy is None:
+         lines.append(_field("proxy", _NONE))
+     else:

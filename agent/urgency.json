@@ -1,0 +1,8 @@
+[
+  { "word": "right-now", "label": "right now", "letter": "r", "digit": "1", "colour": "red", "bold": true },
+  { "word": "now",       "label": "now",       "letter": "n", "digit": "2", "colour": "yellow" },
+  { "word": "next",      "label": "next",      "letter": "t", "digit": "3", "colour": "cyan" },
+  { "word": "someday",   "label": "someday",   "letter": "s", "digit": "4", "colour": "reset" },
+  { "word": "done",      "label": "done",      "letter": "d", "digit": "5", "colour": "darkgray" },
+  { "word": "clear",                           "letter": "c", "digit": "0" }
+]
